@@ -82,7 +82,7 @@ int fftAccumPos = 0;
  
 //  Logging (Monitor output only — plotter ignores these)
 void logInfo(const char* msg) {
-  Serial.print("[INFO]  ");
+  Serial.print("[INFO]  "); //[...] makes it so that the following until println isnt plotted.
   Serial.print(millis());
   Serial.print("ms | ");
   Serial.println(msg);
@@ -265,22 +265,23 @@ bool initI2S() {
     return false;
   }
   i2s_std_config_t std_cfg = {
+    //clock, clock type (philips is the standard)
     .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
     .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
-    .gpio_cfg = {
+    .gpio_cfg = { //pins
       .mclk = I2S_GPIO_UNUSED,
       .bclk = I2S_BCK_PIN,
       .ws = I2S_WS_PIN,
       .dout = I2S_GPIO_UNUSED,
       .din = I2S_SD_PIN,
-      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false }, //invert signals, analogous to a not operator. .ws_inv would make the signal true and false definitions flip (right and left defined opposite)
     },
   };
-  if (i2s_channel_init_std_mode(rx_handle, &std_cfg) != ESP_OK) {
+  if (i2s_channel_init_std_mode(rx_handle, &std_cfg) != ESP_OK) { //rx means recieve data. This sets values in a channel to recieve data under the std_cfg settings error handling is != ESP_OK
     logError("i2s_channel_init_std_mode failed!");
     return false;
   }
-  if (i2s_channel_enable(rx_handle) != ESP_OK) {
+  if (i2s_channel_enable(rx_handle) != ESP_OK) { //actually starts the mic
     logError("i2s_channel_enable failed!");
     return false;
   }
@@ -289,35 +290,35 @@ bool initI2S() {
  
 //  dB Calculation
 // Returns SPL in dB (30-120 scale) if within range, or -1.0 as sentinel.
-double computeDb(int32_t* samples, int count) {
+double computeDb(int32_t* samples, int count) { //takes samples in buffer with the number of them that weren't from an old calculation
   double sumSq = 0.0;
   for (int i = 0; i < count; i++) {
-    double s = (double)samples[i] / DB_REF;
-    sumSq += s * s;
+    double s = (double)samples[i] / DB_REF; //takes fraction of the sample vs max amplitude. "normalization". useful since it has to be relative to a value and this adds that relativity into the value
+    sumSq += s * s; //adds the square of this normalized value since we want the root mean square
   }
-  double rms = sqrt(sumSq / count);
-  if (rms < 1e-10) return -1.0;
-  double dbFS = 20.0 * log10(rms);
-  double spl = dbFS + SPL_OFFSET;
-  if (spl < SPL_MIN || spl > SPL_MAX) return -1.0;
-  return spl;
+  double rms = sqrt(sumSq / count); //final operation in root mean square (could be represented all as sqrt((1/n) * sum(x^2))) where n is the upper limit in the sum, or the number of data points.
+  if (rms < 1e-10) return -1.0; //if the sound is super quiet, return -1. might not happen even in silence since it all depends on sound pressure
+  double dbFS = 20.0 * log10(rms); //graphing log10(rms), you get a logarithm with a max of 0 (the max of rms is 1 since the max of all sumSqs are 1 and they are then added together and divided by the count. essentially, following a constant max db sound you get to 1 for rms)
+  double spl = dbFS + SPL_OFFSET; //explained a bit around line 40 of the code. decibels relative to full scale has an offset from real decibels called the sound pressure level (SPL) offset. defined for INM441 as 94 db = -26 dbFS with a linear offset (+c) solves to 110 db
+  if (spl < SPL_MIN || spl > SPL_MAX) return -1.0; //clipping or other "noise" returns -1 as well.
+  return spl; //returns the db value!!
 }
  
 //  FFT Analysis
 double computeDominantFrequency(int32_t* samples, int count) {
-  int n = min(count, FFT_SAMPLES);
+  int n = min(count, FFT_SAMPLES); //n is the number of valid datapoints or 1024, whichever is lower
   for (int i = 0; i < n; i++) {
-    vReal[i] = (double)(samples[i] >> 8) / 8388608.0;
-    vImag[i] = 0.0;
+    vReal[i] = (double)(samples[i] >> 8) / 8388608.0; //reduces bit depth and normalizes value. moving by 8 bits effectively integer divides by 256 (like how moving one place value divides by 10 in dec) this just removes some extra detail. then it divides by highest signed 24 bit int
+    vImag[i] = 0.0; //sets imaginary portion for fourier transform to 0. no imaginary
   }
-  for (int i = n; i < FFT_SAMPLES; i++) {
+  for (int i = n; i < FFT_SAMPLES; i++) { //all values after nth index of real and imaginary are set to zero.
     vReal[i] = 0.0;
     vImag[i] = 0.0;
   }
  
-  FFT.windowing(FFTWindow::Hamming, FFTDirection::Forward);
-  FFT.compute(FFTDirection::Forward);
-  FFT.complexToMagnitude();
+  FFT.windowing(FFTWindow::Hamming, FFTDirection::Forward); //hamming reduces the jump between different parts of the data. if you take a rectangle containing a part of the wave, there will be a difference in end value and beginning value unless it is an integer many cycles. hamming makes sure that this doesn't mess anything up.
+  FFT.compute(FFTDirection::Forward); //does fft with vreal and vimag
+  FFT.complexToMagnitude(); //from here it becomes hard to understand without full understanding of FFT. in depth comments will not be possible for now.
  
   double binWidth = (double)SAMPLE_RATE / FFT_SAMPLES;
   int minBin = (int)(FFT_MIN_FREQ / binWidth);
@@ -344,15 +345,16 @@ double computeDominantFrequency(int32_t* samples, int count) {
  
 //  Recording
 void startRecording() {
-  while (SD.exists("/rec" + String(fileIndex) + ".wav")) fileIndex++;
-  sprintf(filename, "/rec%d.wav", fileIndex);
-  file = SD.open(filename, FILE_WRITE);
-  if (!file) {
+  while (SD.exists("/rec" + String(fileIndex) + ".wav")) fileIndex++; //iterates fileIndex until there is an unused file name with the format rec(int fileIndex).wav
+  sprintf(filename, "/rec%d.wav", fileIndex); //saves the unused file name to the buffer/array filename
+  file = SD.open(filename, FILE_WRITE); //makes the file and opens it to write
+  if (!file) { //error handling
     logError("Failed to open file!");
     return;
   }
-  writeWavHeader(file, SAMPLE_RATE, 16, 1, 0);
+  writeWavHeader(file, SAMPLE_RATE, 16, 1, 0); //writes an initial wav header (to take up a defined space until we know the data length) this could be changed by using file.seek with header length (defined at beginning) but for now this is fine.
  
+  //give initial values to sums, peaks, counters etc for this recording
   freqSum = 0.0;
   freqCount = 0;
   peakFreq = 0.0;
@@ -365,32 +367,32 @@ void startRecording() {
   recordStartMs = millis();
   isRecording = true;
  
-  printSeparator();
-  Serial.print(F("[REC]   Started -> "));
-  Serial.println(filename);
+  printSeparator(); //defined earlier. basically prints a line in Serial monitor for formatting
+  Serial.print(F("[REC]   Started -> ")); //tell user
+  Serial.println(filename); //tells which file is being made
   logInfo("Press button again to stop.");
   printSeparator();
 }
  
 void stopRecording() {
   isRecording = false;
-  unsigned long dur = millis() - recordStartMs;
+  unsigned long dur = millis() - recordStartMs; //time the recording took
  
-  //must flush to get right size
+  //must flush to return right file.size() to rewrite the header properly
   file.flush();
-  unsigned long dataSize = file.size() - WAVE_HEADER_SIZE;
-  file.seek(0);
-  writeWavHeader(file, SAMPLE_RATE, 16, 1, (int)dataSize);
-  file.close();
+  unsigned long dataSize = file.size() - WAVE_HEADER_SIZE; //size of data in bytes
+  file.seek(0); //goes back to the beginning of the file to rewrite the header
+  writeWavHeader(file, SAMPLE_RATE, 16, 1, (int)dataSize); //writes header
+  file.close(); //flushes again and closes the file
  
   printSeparator();
   Serial.print(F("[REC]   Stopped -> "));
   Serial.println(filename);
-  logStat("Duration", (double)dur / 1000.0, "s");
-  logStat("Data written", (double)dataSize / 1024.0, "KB");
+  logStat("Duration", (double)dur / 1000.0, "s"); //duration in seconds
+  logStat("Data written", (double)dataSize / 1024.0, "KB"); //converts bytes to kilobytes (1024 bc binary architecture requires 1024 not 1000)
  
-  if (freqCount > 0) {
-    double avgFreq = freqSum / (double)freqCount;
+  if (freqCount > 0) { //if any nonzero frequencies have been measured
+    double avgFreq = freqSum / (double)freqCount; //calculate average frequency throughout recording (of nonzero frequencies)
     Serial.println(F("[FREQ SUMMARY] ----------------------------------"));
     logStat("  Min freq", minFreq, "Hz");
     logStat("  Avg freq", avgFreq, "Hz");
@@ -400,38 +402,39 @@ void stopRecording() {
     Serial.print(F("[NOTE]  Avg:  "));
     Serial.println(freqToNoteName(avgFreq));
     Serial.print(F("[NOTE]  Peak: "));
-    Serial.println(freqToNoteName(peakFreq));
+    Serial.println(freqToNoteName(peakFreq));  //note all calculated values
   } else {
-    logInfo("No frequency data (silence?).");
+    logInfo("No frequency data (silence?).");  //if no nonzero frequencies, tell user
   }
  
-  if (dbCount > 0) {
-    double avgDb = dbSum / (double)dbCount;
+  if (dbCount > 0) { //if any nonzero decibel values
+    double avgDb = dbSum / (double)dbCount; //find average decibels throughout the recording
     Serial.println(F("[dB SUMMARY] ------------------------------------"));
-    logStat("  Min dB SPL", minDb, "dB SPL");
+    logStat("  Min dB SPL", minDb, "dB SPL"); //minimum dB sound pressure level + units
     logStat("  Avg dB SPL", avgDb, "dB SPL");
-    logStat("  Peak dB SPL", peakDb, "dB SPL");
+    logStat("  Peak dB SPL", peakDb, "dB SPL"); //remember, logStat was defined earlier.
   }
  
-  digitalWrite(LED_PIN, LOW);
+  digitalWrite(LED_PIN, LOW); //turn the light out since it is no longer recording
   printSeparator();
 }
  
 //  Setup
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(500); //ensure serial monitor sets up correct
  
   printSeparator();
-  logInfo("ESP32 I2S Recorder — ESP-IDF 5.x / core 3.x");
+  logInfo("ESP32 I2S Recorder — ESP-IDF 5.x / core 3.x"); //write the framework used
  
+  //set pins
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(BUTTON_PN2, INPUT_PULLUP);
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
  
-  SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
-  if (!SD.begin(SD_CS_PIN)) {
+  SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN); //initialize spi pins
+  if (!SD.begin(SD_CS_PIN)) { //try communicating with SD card. stop processes if failed
     logError("SD card mount failed!");
     while (1) {
       digitalWrite(LED_PIN, !digitalRead(LED_PIN));
@@ -440,6 +443,7 @@ void setup() {
   }
   logInfo("SD card mounted OK.");
  
+  //try initializing mic. if fail, stop processes
   if (!initI2S()) {
     while (1) {
       digitalWrite(LED_PIN, !digitalRead(LED_PIN));
@@ -455,6 +459,7 @@ void setup() {
  
 //  Loop ─
 void loop() {
+  //take record start/stop button input
   if (digitalRead(BUTTON_PIN) == HIGH) {
     delay(200);
     if (isRecording) {
@@ -466,6 +471,7 @@ void loop() {
       ;
   }
  
+  //take data mode button input (true is plotting false is recording normally)
   if (digitalRead(BUTTON_PN2) == HIGH) {
     delay(200);
     if (isRecording) {
@@ -478,7 +484,7 @@ void loop() {
  
   if (isRecording) {
     digitalWrite(LED_PIN, HIGH);
- 
+    //read from microphone
     int32_t i2sBuffer[READ_SAMPLES];
     size_t bytesRead = 0;
     i2s_channel_read(rx_handle, i2sBuffer, sizeof(i2sBuffer), &bytesRead, portMAX_DELAY);
@@ -493,10 +499,12 @@ void loop() {
  
  
     if (dataMode) {
-      // dB computed every chunk
+      // dB computed every chunk (entire buffer)
       double db = computeDb(i2sBuffer, samplesRead);
+      //only consider decibels greater than or equal to 0. others are error
       bool dbValid = (db >= 0.0);
       if (dbValid) {
+        //calculate useful values
         dbSum += db;
         dbCount++;
         if (db > peakDb) peakDb = db;
@@ -506,11 +514,11 @@ void loop() {
       // FFT accumulation
       for (int i = 0; i < samplesRead; i++) {
         fftAccum[fftAccumPos++] = i2sBuffer[i];
-        if (fftAccumPos >= FFT_SAMPLES) {
+        if (fftAccumPos >= FFT_SAMPLES) { //every time the samples read is >= a certain value, run following code
           fftAccumPos = 0;
           double freq = computeDominantFrequency(fftAccum, FFT_SAMPLES);
  
-          if (freq > 0.0) {
+          if (freq > 0.0) { //accept only valid frequencies
             freqSum += freq;
             freqCount++;
             if (freq > peakFreq) peakFreq = freq;
@@ -519,7 +527,7 @@ void loop() {
             double avgFreq = freqSum / (double)freqCount;
             double avgDb = dbCount > 0 ? dbSum / (double)dbCount : 0.0;
  
-            // Serial Monitor line
+            // Serial Monitor line, print calculated values
             Serial.print(F("[LIVE]  "));
             Serial.print(freq, 1);
             Serial.print(F(" Hz | "));
@@ -530,7 +538,7 @@ void loop() {
               Serial.print(F(" dB SPL"));
             } else Serial.print(F("dB out of range"));
  
-            // Serial Plotter line
+            // Serial Plotter line. plot calculated values
             Serial.print(F("Freq_Hz:"));
             Serial.print(freq, 1);
             Serial.print(F(",Avg_Hz:"));
@@ -551,11 +559,10 @@ void loop() {
       }
     }
  
-  } else {
+  } else { //this is if(!recording)
     digitalWrite(LED_PIN, LOW);
     fftAccumPos = 0;
-    //Serial.println(F("Freq_Hz:0,Avg_Hz:0,dB_SPL:0,Avg_dB_SPL:0"));
+    //Serial.println(F("Freq_Hz:0,Avg_Hz:0,dB_SPL:0,Avg_dB_SPL:0")); //doesn't need to be plotted if not recording. it gets annoying when this is uncommented.
     delay(50);
   }
 }
- 
