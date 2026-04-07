@@ -1,0 +1,561 @@
+#include <SD.h>
+#include <Arduino.h>
+#include <SPI.h>
+#include <FS.h>
+#include "driver/i2s_std.h"
+#include "driver/gpio.h"
+#include <arduinoFFT.h>  // Library Manager: "arduinoFFT" by Enrique Conde v2.x
+ 
+//  Pin Definitions
+#define I2S_BCK_PIN GPIO_NUM_15
+#define I2S_WS_PIN GPIO_NUM_2
+#define I2S_SD_PIN GPIO_NUM_26
+ 
+#define SD_CS_PIN 13
+#define SD_MOSI_PIN 14
+#define SD_MISO_PIN 27
+#define SD_SCK_PIN 12
+ 
+#define BUTTON_PIN 25
+#define BUTTON_PN2 22
+#define LED_PIN 4
+ 
+//  Audio Config
+#define SAMPLE_RATE 48000
+#define WAVE_HEADER_SIZE 76
+#define READ_SAMPLES 256
+ 
+//  FFT Config ─
+#define FFT_SAMPLES 1024
+#define FFT_MIN_FREQ 20.0     // Hz — human hearing lower limit
+#define FFT_MAX_FREQ 20000.0  // Hz — human hearing upper limit
+ 
+//  dB Config
+// Reference amplitude — full-scale 32-bit signed = 2^31
+#define DB_REF 2147483648.0
+ 
+// SPL Calibration:
+// dBFS (what the mic returns) is negative. SPL (the chart) is positive.
+// Formula: SPL = dBFS + SPL_OFFSET
+// Calibrated from INMP441 datasheet: sensitivity = -26 dBFS at 94 dB SPL
+// Therefore: SPL_OFFSET = 94 - (-26) = 120
+// Formula: SPL dB = dBFS + 120
+// This is spec-accurate. Fine-tune by +/-3 if your unit varies (datasheet range: -29 to -23 dBFS).
+#define SPL_OFFSET 110.0
+ 
+// Valid SPL range to record (matches the chart: 30-120 dB SPL)
+#define SPL_MIN 30.0   // dB SPL — whisper quiet library
+#define SPL_MAX 120.0  // dB SPL — threshold of pain
+ 
+//  I2S handle ─
+static i2s_chan_handle_t rx_handle = NULL;
+ 
+//  Global State
+File file;
+bool isRecording = false;
+bool dataMode = false;
+int fileIndex = 1;
+int year = 2026;
+int month = 04;
+int day = 07;
+char filename[32];
+unsigned long recordStartMs = 0;
+ 
+// Frequency tracking
+double vReal[FFT_SAMPLES];
+double vImag[FFT_SAMPLES];
+ArduinoFFT<double> FFT = ArduinoFFT<double>(vReal, vImag, FFT_SAMPLES, SAMPLE_RATE);
+ 
+double freqSum = 0.0;
+unsigned long freqCount = 0;
+double peakFreq = 0.0;
+double minFreq = 99999.0;
+ 
+// dB tracking
+double dbSum = 0.0;
+unsigned long dbCount = 0;
+double peakDb = SPL_MIN;  // start at floor of valid range
+double minDb = SPL_MAX;   // start at ceiling, first real reading pulls it down
+ 
+int32_t fftAccum[FFT_SAMPLES];
+int fftAccumPos = 0;
+ 
+//  Logging (Monitor output only — plotter ignores these)
+void logInfo(const char* msg) {
+  Serial.print("[INFO]  ");
+  Serial.print(millis());
+  Serial.print("ms | ");
+  Serial.println(msg);
+}
+void logError(const char* msg) {
+  Serial.print("[ERROR] ");
+  Serial.print(millis());
+  Serial.print("ms | ");
+  Serial.println(msg);
+}
+void logStat(const char* label, double value, const char* unit) {
+  Serial.print("[STAT]  ");
+  Serial.print(label);
+  Serial.print(": ");
+  Serial.print(value, 2);
+  Serial.print(" ");
+  Serial.println(unit);
+}
+void printSeparator() {
+  Serial.println(F("[----] -----------------------------------------"));
+}
+ 
+//  Freq to Note
+String freqToNoteName(double freq) {
+  if (freq <= 0) return "N/A";
+  const char* names[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+  int midi = (int)round(12.0 * log2(freq / 440.0) + 69.0);
+  midi = constrain(midi, 0, 127);
+  return String(names[midi % 12]) + String((midi / 12) - 1) + " (" + String(freq, 1) + " Hz)";
+}
+ 
+//WAV Header
+void writeWavHeader(File& f, int sampleRate, int bitsPerSample, int channels, int dataSize) {
+  byte h[WAVE_HEADER_SIZE];
+  int fileSize = dataSize + WAVE_HEADER_SIZE - 8;
+  int byteRate = sampleRate * channels * (bitsPerSample / 8);
+  int icrdSize = 12;
+  int listChunkSz = 4 + (8 + icrdSize);
+ 
+  //Wav files are all RIFF files. First four Bytes in header are "RIFF"
+  h[0] = 'R';
+  h[1] = 'I';
+  h[2] = 'F';
+  h[3] = 'F';
+ 
+  //Header chunk size in little endian (everything but the RIFF byte and the size byte)
+  h[4] = (byte)(fileSize);
+  h[5] = (byte)(fileSize >> 8);
+  h[6] = (byte)(fileSize >> 16);
+  h[7] = (byte)(fileSize >> 24);
+ 
+  //declare wave file
+  h[8] = 'W';
+  h[9] = 'A';
+  h[10] = 'V';
+  h[11] = 'E';
+ 
+  //declare format subchunk including null byte
+  h[12] = 'f';
+  h[13] = 'm';
+  h[14] = 't';
+  h[15] = ' ';
+ 
+  //size of format subchunk. is always 16 for Pulse Code Modulation Data.
+  h[16] = 16;
+  h[17] = 0;
+  h[18] = 0;
+  h[19] = 0;
+ 
+  //declares that audio format is Pulse Code Modulation (this info is stored as number 1)
+  h[20] = 1;
+  h[21] = 0;
+ 
+  //store the number of channels (1 mic for our purpose)
+  h[22] = channels;
+  h[23] = 0;
+ 
+  //store sample rate little endian
+  h[24] = (byte)(sampleRate);
+  h[25] = (byte)(sampleRate >> 8);
+  h[26] = (byte)(sampleRate >> 16);
+  h[27] = (byte)(sampleRate >> 24);
+ 
+  //store byte rate little endian
+  h[28] = (byte)(byteRate);
+  h[29] = (byte)(byteRate >> 8);
+  h[30] = (byte)(byteRate >> 16);
+  h[31] = (byte)(byteRate >> 24);
+ 
+  //store sum(one sample from all channels)
+  h[32] = (byte)(channels * (bitsPerSample / 8));
+  h[33] = 0;
+ 
+  //store bits per sample from an individual channel
+  h[34] = bitsPerSample;
+  h[35] = 0;
+ 
+  //start Info chunk
+  h[36] = 'L';
+  h[37] = 'I';
+  h[38] = 'S';
+  h[39] = 'T';
+ 
+  //convert to byte
+  for (int i = 0; i < 4; i++) {
+    h[40 + i] = (byte)((listChunkSz >> (8 * i)) & 0xFF);
+  }
+ 
+  h[44] = 'I';
+  h[45] = 'N';
+  h[46] = 'F';
+  h[47] = 'O';
+ 
+  //date
+  h[48] = 'I';
+  h[49] = 'C';
+  h[50] = 'R';
+  h[51] = 'D';
+ 
+  //size of date subchunk
+  h[52] = 12;
+  h[53] = 0;
+  h[54] = 0;
+  h[55] = 0;
+ 
+  //store date
+  char yearStr[6];
+  sprintf(yearStr, "%d ", year % 10000);
+ 
+  char monthStr[3];
+  sprintf(monthStr, "%d ", month % 100);
+ 
+  char dayStr[3];
+  sprintf(dayStr, "%d ", day % 100);
+  h[56] = yearStr[0];
+  h[57] = yearStr[1];
+  h[58] = yearStr[2];
+  h[59] = yearStr[3];
+  h[60] = '-';
+  h[61] = monthStr[0];
+  h[62] = monthStr[1];
+  h[63] = '-';
+  h[64] = dayStr[0];
+  h[65] = dayStr[1];
+  h[66] = '\0';
+  h[67] = 0x00;
+  // ex: "2026-04-12(\0)(null)"
+ 
+ 
+ 
+  //start data chunk
+  h[68] = 'd';
+  h[69] = 'a';
+  h[70] = 't';
+  h[71] = 'a';
+  h[72] = (byte)(dataSize);
+  h[73] = (byte)(dataSize >> 8);
+  h[74] = (byte)(dataSize >> 16);
+  h[75] = (byte)(dataSize >> 24);
+  f.write(h, WAVE_HEADER_SIZE);
+}
+ 
+void copyString(String s, byte* a, int aLength) {
+  int i;
+  for (i = 0; i < s.length() && i < aLength; i++) {
+    a[i] = s[i];
+  }
+ 
+  for (; i < aLength; i++) {
+    a[i] = 0;
+  }
+}
+ 
+//I2S Init
+bool initI2S() {
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  chan_cfg.auto_clear = true;
+  if (i2s_new_channel(&chan_cfg, NULL, &rx_handle) != ESP_OK) {
+    logError("i2s_new_channel failed!");
+    return false;
+  }
+  i2s_std_config_t std_cfg = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = I2S_BCK_PIN,
+      .ws = I2S_WS_PIN,
+      .dout = I2S_GPIO_UNUSED,
+      .din = I2S_SD_PIN,
+      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+    },
+  };
+  if (i2s_channel_init_std_mode(rx_handle, &std_cfg) != ESP_OK) {
+    logError("i2s_channel_init_std_mode failed!");
+    return false;
+  }
+  if (i2s_channel_enable(rx_handle) != ESP_OK) {
+    logError("i2s_channel_enable failed!");
+    return false;
+  }
+  return true;
+}
+ 
+//  dB Calculation
+// Returns SPL in dB (30-120 scale) if within range, or -1.0 as sentinel.
+double computeDb(int32_t* samples, int count) {
+  double sumSq = 0.0;
+  for (int i = 0; i < count; i++) {
+    double s = (double)samples[i] / DB_REF;
+    sumSq += s * s;
+  }
+  double rms = sqrt(sumSq / count);
+  if (rms < 1e-10) return -1.0;
+  double dbFS = 20.0 * log10(rms);
+  double spl = dbFS + SPL_OFFSET;
+  if (spl < SPL_MIN || spl > SPL_MAX) return -1.0;
+  return spl;
+}
+ 
+//  FFT Analysis
+double computeDominantFrequency(int32_t* samples, int count) {
+  int n = min(count, FFT_SAMPLES);
+  for (int i = 0; i < n; i++) {
+    vReal[i] = (double)(samples[i] >> 8) / 8388608.0;
+    vImag[i] = 0.0;
+  }
+  for (int i = n; i < FFT_SAMPLES; i++) {
+    vReal[i] = 0.0;
+    vImag[i] = 0.0;
+  }
+ 
+  FFT.windowing(FFTWindow::Hamming, FFTDirection::Forward);
+  FFT.compute(FFTDirection::Forward);
+  FFT.complexToMagnitude();
+ 
+  double binWidth = (double)SAMPLE_RATE / FFT_SAMPLES;
+  int minBin = (int)(FFT_MIN_FREQ / binWidth);
+  int maxBin = min((int)(FFT_MAX_FREQ / binWidth), FFT_SAMPLES / 2 - 1);
+ 
+  double maxMag = 0.0;
+  int maxIdx = -1;
+  for (int i = minBin; i <= maxBin; i++) {
+    if (vReal[i] > maxMag) {
+      maxMag = vReal[i];
+      maxIdx = i;
+    }
+  }
+  if (maxIdx < 0 || maxMag < 0.0001) return -1.0;
+ 
+  double freq = maxIdx * binWidth;
+  if (maxIdx > 0 && maxIdx < FFT_SAMPLES / 2 - 1) {
+    double a = vReal[maxIdx - 1], b = vReal[maxIdx], c = vReal[maxIdx + 1];
+    double d = a - 2.0 * b + c;
+    if (d != 0.0) freq = (maxIdx + 0.5 * (a - c) / d) * binWidth;
+  }
+  return freq;
+}
+ 
+//  Recording
+void startRecording() {
+  while (SD.exists("/rec" + String(fileIndex) + ".wav")) fileIndex++;
+  sprintf(filename, "/rec%d.wav", fileIndex);
+  file = SD.open(filename, FILE_WRITE);
+  if (!file) {
+    logError("Failed to open file!");
+    return;
+  }
+  writeWavHeader(file, SAMPLE_RATE, 16, 1, 0);
+ 
+  freqSum = 0.0;
+  freqCount = 0;
+  peakFreq = 0.0;
+  minFreq = 99999.0;
+  dbSum = 0.0;
+  dbCount = 0;
+  peakDb = SPL_MIN;
+  minDb = SPL_MAX;
+  fftAccumPos = 0;
+  recordStartMs = millis();
+  isRecording = true;
+ 
+  printSeparator();
+  Serial.print(F("[REC]   Started -> "));
+  Serial.println(filename);
+  logInfo("Press button again to stop.");
+  printSeparator();
+}
+ 
+void stopRecording() {
+  isRecording = false;
+  unsigned long dur = millis() - recordStartMs;
+ 
+  //must flush to get right size
+  file.flush();
+  unsigned long dataSize = file.size() - WAVE_HEADER_SIZE;
+  file.seek(0);
+  writeWavHeader(file, SAMPLE_RATE, 16, 1, (int)dataSize);
+  file.close();
+ 
+  printSeparator();
+  Serial.print(F("[REC]   Stopped -> "));
+  Serial.println(filename);
+  logStat("Duration", (double)dur / 1000.0, "s");
+  logStat("Data written", (double)dataSize / 1024.0, "KB");
+ 
+  if (freqCount > 0) {
+    double avgFreq = freqSum / (double)freqCount;
+    Serial.println(F("[FREQ SUMMARY] ----------------------------------"));
+    logStat("  Min freq", minFreq, "Hz");
+    logStat("  Avg freq", avgFreq, "Hz");
+    logStat("  Peak freq", peakFreq, "Hz");
+    Serial.print(F("[NOTE]  Min:  "));
+    Serial.println(freqToNoteName(minFreq));
+    Serial.print(F("[NOTE]  Avg:  "));
+    Serial.println(freqToNoteName(avgFreq));
+    Serial.print(F("[NOTE]  Peak: "));
+    Serial.println(freqToNoteName(peakFreq));
+  } else {
+    logInfo("No frequency data (silence?).");
+  }
+ 
+  if (dbCount > 0) {
+    double avgDb = dbSum / (double)dbCount;
+    Serial.println(F("[dB SUMMARY] ------------------------------------"));
+    logStat("  Min dB SPL", minDb, "dB SPL");
+    logStat("  Avg dB SPL", avgDb, "dB SPL");
+    logStat("  Peak dB SPL", peakDb, "dB SPL");
+  }
+ 
+  digitalWrite(LED_PIN, LOW);
+  printSeparator();
+}
+ 
+//  Setup
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+ 
+  printSeparator();
+  logInfo("ESP32 I2S Recorder — ESP-IDF 5.x / core 3.x");
+ 
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_PN2, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+ 
+  SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+  if (!SD.begin(SD_CS_PIN)) {
+    logError("SD card mount failed!");
+    while (1) {
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+      delay(100);
+    }
+  }
+  logInfo("SD card mounted OK.");
+ 
+  if (!initI2S()) {
+    while (1) {
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+      delay(200);
+    }
+  }
+  logInfo("I2S driver ready.");
+  logInfo("Ready. Press button to start/stop recording.");
+ 
+  Serial.println(F("Freq_Hz,Avg_Hz,dB_SPL,Avg_dB_SPL"));
+  printSeparator();
+}
+ 
+//  Loop ─
+void loop() {
+  if (digitalRead(BUTTON_PIN) == HIGH) {
+    delay(200);
+    if (isRecording) {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+    while (digitalRead(BUTTON_PIN) == HIGH)
+      ;
+  }
+ 
+  if (digitalRead(BUTTON_PN2) == HIGH) {
+    delay(200);
+    if (isRecording) {
+      stopRecording();
+    }
+    dataMode = !dataMode;
+    while (digitalRead(BUTTON_PN2) == HIGH)
+      ;
+  }
+ 
+  if (isRecording) {
+    digitalWrite(LED_PIN, HIGH);
+ 
+    int32_t i2sBuffer[READ_SAMPLES];
+    size_t bytesRead = 0;
+    i2s_channel_read(rx_handle, i2sBuffer, sizeof(i2sBuffer), &bytesRead, portMAX_DELAY);
+    int samplesRead = bytesRead / 4;
+ 
+    // Write 16-bit audio to SD
+    int16_t samples16[READ_SAMPLES];
+    for (int i = 0; i < samplesRead; i++) {
+      samples16[i] = (int16_t)(i2sBuffer[i] >> 14);
+    }
+    file.write((uint8_t*)samples16, samplesRead * 2);
+ 
+ 
+    if (dataMode) {
+      // dB computed every chunk
+      double db = computeDb(i2sBuffer, samplesRead);
+      bool dbValid = (db >= 0.0);
+      if (dbValid) {
+        dbSum += db;
+        dbCount++;
+        if (db > peakDb) peakDb = db;
+        if (dbCount == 1 || db < minDb) minDb = db;
+      }
+ 
+      // FFT accumulation
+      for (int i = 0; i < samplesRead; i++) {
+        fftAccum[fftAccumPos++] = i2sBuffer[i];
+        if (fftAccumPos >= FFT_SAMPLES) {
+          fftAccumPos = 0;
+          double freq = computeDominantFrequency(fftAccum, FFT_SAMPLES);
+ 
+          if (freq > 0.0) {
+            freqSum += freq;
+            freqCount++;
+            if (freq > peakFreq) peakFreq = freq;
+            if (freq < minFreq) minFreq = freq;
+ 
+            double avgFreq = freqSum / (double)freqCount;
+            double avgDb = dbCount > 0 ? dbSum / (double)dbCount : 0.0;
+ 
+            // Serial Monitor line
+            Serial.print(F("[LIVE]  "));
+            Serial.print(freq, 1);
+            Serial.print(F(" Hz | "));
+            Serial.print(freqToNoteName(freq));
+            Serial.print(F(" | "));
+            if (dbValid) {
+              Serial.print(db, 1);
+              Serial.print(F(" dB SPL"));
+            } else Serial.print(F("dB out of range"));
+ 
+            // Serial Plotter line
+            Serial.print(F("Freq_Hz:"));
+            Serial.print(freq, 1);
+            Serial.print(F(",Avg_Hz:"));
+            Serial.print(avgFreq, 1);
+            if (dbValid) {
+              Serial.print(F(",dB_SPL:"));
+              Serial.print(db, 1);
+              Serial.print(F(",Avg_dB_SPL:"));
+              Serial.print(avgDb, 1);
+            } else {
+              Serial.print(F(",dB_SPL:0,Avg_dB_SPL:0"));
+            }
+            float wave = (float)(i2sBuffer[0] >> 16) / 32768.0f;
+            Serial.print(F(",Wave:"));
+            Serial.println(wave * 60.0f, 2);
+          }
+        }
+      }
+    }
+ 
+  } else {
+    digitalWrite(LED_PIN, LOW);
+    fftAccumPos = 0;
+    //Serial.println(F("Freq_Hz:0,Avg_Hz:0,dB_SPL:0,Avg_dB_SPL:0"));
+    delay(50);
+  }
+}
+ 
